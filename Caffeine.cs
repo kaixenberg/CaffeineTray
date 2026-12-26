@@ -33,6 +33,14 @@ public static class Native
     [StructLayout(LayoutKind.Sequential)]
     public struct Margins { public int Left, Right, Top, Bottom; }
 
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Rect { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct IconId { public int Size; public IntPtr Window; public uint Id; public Guid Guid; }
+
+    [DllImport("shell32.dll")] public static extern int Shell_NotifyIconGetRect(ref IconId id, out Rect rect);
+
     public static bool AnimationsEnabled
     {
         get { int on = 1; SystemParametersInfo(0x1042, 0, ref on, 0); return on != 0; } // SPI_GETCLIENTAREAANIMATION
@@ -108,7 +116,7 @@ public static class Cup
 }
 
 // Panel with one Quick Settings style tile. Like Twinkle Tray's panel it slides out of the
-// taskbar corner, takes focus, and stays open until focus moves elsewhere.
+// taskbar, takes focus, and stays open until focus moves elsewhere.
 public class Flyout : Form
 {
     const int SlideMs = 180;
@@ -163,13 +171,18 @@ public class Flyout : Form
 
     public void Open(Point anchor)
     {
+        // DWM draws acrylic as flat grey once a borderless window has been hidden and shown again,
+        // so every opening gets a fresh window.
+        if (IsHandleCreated) RecreateHandle();
         ApplyBackdrop();
         Screen screen = Screen.FromPoint(anchor);
         Rectangle wa = screen.WorkingArea, all = screen.Bounds;
         bool top = wa.Top > all.Top || (wa.Bottom == all.Bottom && anchor.Y < all.Top + all.Height / 2);
         bool left = wa.Left > all.Left;
         int gap = S(12);
-        to = new Point(left ? wa.Left + gap : wa.Right - Width - gap, top ? wa.Top + gap : wa.Bottom - Height - gap);
+        // Centre on the icon, but stay on screen.
+        int x = left ? wa.Left + gap : Math.Max(wa.Left + gap, Math.Min(anchor.X - Width / 2, wa.Right - Width - gap));
+        to = new Point(x, top ? wa.Top + gap : wa.Bottom - Height - gap);
         from = Native.AnimationsEnabled ? new Point(to.X, top ? wa.Top : wa.Bottom - Height) : to;
         Location = from;
         hover = false;
@@ -342,7 +355,7 @@ public class CaffeineApp : ApplicationContext
         {
             if (e.Button != MouseButtons.Left) return;
             if (closeOnMouseUp) flyout.Dismiss();
-            else flyout.Open(Cursor.Position);
+            else flyout.Open(IconCenter());
             closeOnMouseUp = false;
         };
         flyout.TileClicked += delegate { Cycle(); };
@@ -353,6 +366,28 @@ public class CaffeineApp : ApplicationContext
 
         SetStep(0);
         tray.Visible = true;
+    }
+
+    // Centre of the clicked icon, so the panel lines up wherever on the icon the click landed.
+    // NotifyIcon keeps its window and id private; without them the cursor is close enough.
+    Point IconCenter()
+    {
+        Point cursor = Cursor.Position;
+        BindingFlags hidden = BindingFlags.NonPublic | BindingFlags.Instance;
+        FieldInfo window = typeof(NotifyIcon).GetField("window", hidden), id = typeof(NotifyIcon).GetField("id", hidden);
+        if (window == null || id == null) return cursor;
+        NativeWindow owner = window.GetValue(tray) as NativeWindow;
+        if (owner == null) return cursor;
+
+        Native.IconId icon = new Native.IconId();
+        icon.Size = Marshal.SizeOf(typeof(Native.IconId));
+        icon.Window = owner.Handle;
+        icon.Id = Convert.ToUInt32(id.GetValue(tray));
+        Native.Rect r;
+        if (Native.Shell_NotifyIconGetRect(ref icon, out r) != 0) return cursor;
+        Rectangle bounds = Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom);
+        // Taskbars on other monitors show a copy of the icon, but only the main one is reported.
+        return bounds.Contains(cursor) ? new Point(bounds.Left + bounds.Width / 2, bounds.Top + bounds.Height / 2) : cursor;
     }
 
     public void Cycle() { SetStep((step + 1) % Steps.Length); }
